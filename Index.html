@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Portland metocean</title>
+<style>
+  :root { --bg:#f4f1e8; --well:#ddd6c2; --ink:#0e2233; --gray:#0e2233b3; --accent:#0b6b7a; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0e1b26; --well:#1d3247; --ink:#eaf2f5; --gray:#eaf2f5b3; --accent:#4fc3d0; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.3 -apple-system, system-ui, "Segoe UI", sans-serif; }
+  main { max-width:560px; margin:0 auto; padding:16px 20px 32px; }
+  .tabs, .charts { display:flex; gap:6px; }
+  .tabs button, .charts button { flex:1; background:none; border:0; border-bottom:3px solid var(--well); color:var(--gray); font:inherit; font-size:14px; padding:6px 0 8px; cursor:pointer; }
+  .tabs button.on, .charts button.on { color:var(--ink); font-weight:700; border-color:var(--accent); }
+  header { display:flex; justify-content:space-between; align-items:center; margin:16px 0 8px; }
+  h1 { font-size:20px; margin:0; }
+  h2 { font-size:17px; margin:24px 0 4px; }
+  #refresh { background:none; border:0; color:var(--gray); font-size:22px; cursor:pointer; }
+  .heroes { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .lab { color:var(--gray); font-size:15px; }
+  .big { font-size:40px; font-weight:700; line-height:1.1; }
+  .stats { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin:16px 0; font-size:14px; }
+  .stats b { display:block; } .stats span { color:var(--gray); }
+  .row { display:flex; justify-content:space-between; gap:12px; padding:10px 0; border:0; background:none; color:inherit; font:inherit; width:100%; text-align:left; cursor:pointer; }
+  .row.on b { color:var(--accent); } .row span { color:var(--gray); font-size:14px; }
+  .cap { display:flex; justify-content:space-between; color:var(--gray); font-size:13px; margin-top:4px; }
+  svg { width:100%; height:90px; display:block; margin-top:8px; }
+  #status, footer { color:var(--gray); font-size:13px; margin-top:20px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="tabs" id="tabs"></div>
+  <header><h1 id="name">Portland metocean</h1><button id="refresh" aria-label="Refresh">&#8635;</button></header>
+  <div class="heroes">
+    <div><div class="lab">Wind</div><div class="big" id="wind">–</div><div class="lab" id="windSub"></div></div>
+    <div><div class="lab">Waves</div><div class="big" id="waves">–</div><div class="lab" id="waveSub"></div></div>
+  </div>
+  <div class="stats">
+    <div><b id="tide">–</b><span id="tideSub"></span></div>
+    <div><b id="hw">–</b><span id="lw"></span></div>
+    <div><b id="sea">–</b><span id="flow"></span></div>
+  </div>
+  <div class="charts" id="charts"></div>
+  <svg id="chart" viewBox="0 0 300 90" preserveAspectRatio="none"></svg>
+  <div class="cap"><span>now</span><span>next 24 h</span></div>
+  <h2>All locations</h2>
+  <div id="all"></div>
+  <div id="status">Loading…</div>
+  <footer>Forecast: Open-Meteo models (about 9 km grid, so nearby spots look alike; high/low water to the nearest hour). Measured: Environment Agency Portland tide gauge, metres relative to Ordnance Datum. Not for navigation.</footer>
+</main>
+<script>
+// ---- Settings ---------------------------------------------------------
+const LOCS = [
+  { name: "Portland Harbour", tab: "Harbour", lat: 50.60, lon: -2.41 },
+  { name: "Weymouth Bay",     tab: "Bay",     lat: 50.61, lon: -2.37 },
+  { name: "Portland Bill",    tab: "Bill",    lat: 50.49, lon: -2.45 },
+  { name: "St Albans Head",   tab: "Albans",  lat: 50.55, lon: -2.06 },
+];
+const GAUGE = "https://environment.data.gov.uk/flood-monitoring/id/stations/44106/readings?_sorted&_limit=12";
+const CHARTS = { wh: "Waves", wind: "Wind", sl: "Tide (model)" };
+const REFRESH_MIN = 30;
+
+// ---- Helpers ----------------------------------------------------------
+const PTS = ["N","NNE","NE","ENE","E","ESE","SE","SSE","S","SSW","SW","WSW","W","WNW","NW","NNW"];
+const compass = d => d == null ? "" : PTS[Math.round(d / 22.5) % 16];
+const num = (v, p = 0) => v == null ? "–" : v.toFixed(p);
+const $ = id => document.getElementById(id);
+const hhmm = ms => ms ? new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/London" }).format(new Date(ms)) : "–";
+let sel = +localStorage.sel || 0, chart = localStorage.chart || "wh", data = null, gauge = null;
+
+async function get(url, name) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error("HTTP " + r.status + " for " + name);
+  return r.json();
+}
+
+// ---- Data -------------------------------------------------------------
+async function load() {
+  $("status").textContent = "Loading…";
+  const la = LOCS.map(l => l.lat).join(","), lo = LOCS.map(l => l.lon).join(",");
+  try {
+    const [m, a] = await Promise.all([
+      get("https://marine-api.open-meteo.com/v1/marine?latitude=" + la + "&longitude=" + lo +
+        "&current=wave_height,wave_period,wave_direction,sea_surface_temperature,ocean_current_velocity,ocean_current_direction" +
+        "&hourly=wave_height,wave_period,sea_level_height_msl&forecast_hours=26&timeformat=unixtime", "marine"),
+      get("https://api.open-meteo.com/v1/forecast?latitude=" + la + "&longitude=" + lo +
+        "&current=wind_direction_10m&hourly=wind_speed_10m,wind_gusts_10m&wind_speed_unit=kn&forecast_hours=26&timeformat=unixtime", "wind"),
+    ]);
+    try {   // the gauge is a bonus: keep the last reading if it fails
+      const g = await get(GAUGE, "gauge"), v = g.items.map(x => x.value).filter(x => typeof x === "number");
+      gauge = v.length ? { at: Date.parse(g.items[0].dateTime), h: v[0], rate: v.length > 4 ? v[0] - v[4] : 0 } : null;
+    } catch (e) { console.warn(e); }
+    const now = Date.now();
+    const start = t => { let s = 0; t.forEach((x, k) => { if (x * 1000 <= now) s = k; }); return s; };
+    data = LOCS.map((_, k) => {
+      const M = m[k], A = a[k], c = M.current || {}, sm = start(M.hourly.time), sa = start(A.hourly.time);
+      const cut = (arr, s) => (arr || []).slice(s, s + 24);
+      return { wd: c.wave_direction, sst: c.sea_surface_temperature, cur: c.ocean_current_velocity / 1.852, wdir: A.current && A.current.wind_direction_10m,
+        t0: M.hourly.time[sm] * 1000, wh: cut(M.hourly.wave_height, sm), wp: cut(M.hourly.wave_period, sm), sl: cut(M.hourly.sea_level_height_msl, sm),
+        wind: cut(A.hourly.wind_speed_10m, sa), gust: cut(A.hourly.wind_gusts_10m, sa) };
+    });
+    $("status").textContent = "Updated " + hhmm(Date.now());
+  } catch (e) {
+    $("status").textContent = "Could not load data: " + e.message;
+  }
+  render();
+}
+
+const at = (L, key) => L ? L[key][Math.min(Math.max(Math.floor((Date.now() - L.t0) / 36e5), 0), L[key].length - 1)] : null;
+function extremes(L) {
+  const a = L.sl, out = {};
+  for (let j = Math.max(Math.floor((Date.now() - L.t0) / 36e5), 1); j < a.length - 1; j++) {
+    if (a[j] == null) continue;
+    if (!out.hw && a[j] >= a[j - 1] && a[j] > a[j + 1]) out.hw = L.t0 + j * 36e5;
+    if (!out.lw && a[j] <= a[j - 1] && a[j] < a[j + 1]) out.lw = L.t0 + j * 36e5;
+  }
+  return out;
+}
+
+// ---- View -------------------------------------------------------------
+function render() {
+  $("tabs").innerHTML = LOCS.map((l, k) => `<button class="${k === sel ? "on" : ""}" data-i="${k}">${l.tab}</button>`).join("");
+  $("charts").innerHTML = Object.entries(CHARTS).map(([k, n]) => `<button class="${k === chart ? "on" : ""}" data-k="${k}">${n}</button>`).join("");
+  $("name").textContent = LOCS[sel].name;
+  if (!data) return;
+  const L = data[sel], w = at(L, "wind"), g = at(L, "gust"), ex = extremes(L);
+  const G = gauge && Date.now() - gauge.at < 3 * 36e5 ? gauge : null;
+  const trend = !G ? "" : Math.abs(G.rate) < 0.05 ? "steady" : G.rate > 0 ? "rising" : "falling";
+  $("wind").textContent = num(w) + " kn";
+  $("windSub").textContent = compass(L.wdir) + " gust " + num(g);
+  $("waves").textContent = num(at(L, "wh"), 1) + " m";
+  $("waveSub").textContent = num(at(L, "wp")) + " s " + compass(L.wd);
+  $("tide").textContent = G ? "Tide " + (G.h > 0 ? "+" : "") + G.h.toFixed(2) + " m" : "Tide –";
+  $("tideSub").textContent = G ? "gauge, " + trend : "gauge offline";
+  $("hw").textContent = "HW " + hhmm(ex.hw);
+  $("lw").textContent = "LW " + hhmm(ex.lw);
+  $("sea").textContent = "Sea " + num(L.sst) + "°C";
+  $("flow").textContent = "Flow " + num(L.cur, 1) + " kn";
+  const d = L[chart].filter(v => v != null);
+  if (d.length > 2) {
+    const lo = chart === "sl" ? Math.min(...d) : 0, hi = Math.max(...d, chart === "wind" ? 10 : chart === "wh" ? 0.5 : -Infinity), span = (hi - lo) || 1;
+    const pts = d.map((v, i) => [i / (d.length - 1) * 300, 80 - (v - lo) / span * 70]);
+    const line = pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join("");
+    $("chart").innerHTML = `<path d="${line}L300 90L0 90Z" fill="var(--accent)" opacity=".2"/><path d="${line}" fill="none" stroke="var(--accent)" stroke-width="2.5" vector-effect="non-scaling-stroke"/><circle cx="${pts[0][0]}" cy="${pts[0][1]}" r="4" fill="var(--accent)"/>`;
+  } else $("chart").innerHTML = "";
+  $("all").innerHTML = LOCS.map((l, k) => { const X = data[k];
+    return `<button class="row ${k === sel ? "on" : ""}" data-i="${k}"><b>${l.name}</b><span>${compass(X.wdir)} ${num(at(X, "wind"))} kn · ${num(at(X, "wh"), 1)} m · ${num(at(X, "wp"))} s</span></button>`; }).join("");
+}
+
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-i],[data-k]"); if (!b) return;
+  if (b.dataset.i != null) localStorage.sel = sel = +b.dataset.i;
+  if (b.dataset.k) localStorage.chart = chart = b.dataset.k;
+  render();
+});
+$("refresh").onclick = load;
+render(); load(); setInterval(load, REFRESH_MIN * 60000);
+</script>
+</body>
+</html>
